@@ -6,6 +6,7 @@ process.env.SQL_DATABASE=`ShopwizeTest_${Date.now()}`;
 process.env.NODE_ENV='test';process.env.DEMO_AUTH_ENABLED='true';process.env.MOCK_PAYMENTS_ENABLED='true';process.env.SHOPWIZE_TEST_IMPORT='true';
 await import('./migrate.js');await import('./seed.js');
 const {app}=await import('../server/index.js');const {query,closeDb}=await import('../server/db.js');const {minor,percent}=await import('../server/money.js');
+const {testWebsite, testShopPagination, testMixedGallery, testRepeatGalleryMigration}=await import('./website-gallery-check.js');
 const {applyCaptures,releaseOrder}=await import('../server/services/checkout.js');
 const server=app.listen(0,'127.0.0.1');await new Promise<void>(r=>server.on('listening',r));const port=(server.address() as any).port;const base=`http://127.0.0.1:${port}`;
 const results:{name:string;status:string;detail?:string}[]=[];
@@ -15,6 +16,16 @@ const guest=new Client(),vendor=new Client(),otherVendor=new Client(),admin=new 
 const address={name:'Checkout Test',email:'checkout@example.test',line1:'123 Test Street',city:'Test City',region:'CA',postal:'90210',country:'US'};const access=randomUUID()+randomUUID(),idem=randomUUID();
 try{
  await test('SQL migrations apply and catalog bootstrap loads',async()=>{const b=await guest.boot();assert.equal(b.categories.length,6);assert.equal(b.vendors.length,3);const r=await guest.call('/products');assert.equal(r.status,200);products=r.data.items;assert.equal(products.length,12);first=products.find(p=>p.vendorSlug==='form-and-field'&&p.variants[0].available>0);second=products.find(p=>p.vendorSlug==='everyday-studio'&&p.variants[0].available>0);await vendor.as('vendor');await otherVendor.as('vendor2');await admin.as('admin');});
+ await test('The host Items list includes published listings and the session identifies the signed-in account',async()=>{
+   const account=await admin.boot();
+   assert.equal(account.user.email,'admin@shopwize.test');
+   assert.equal(account.user.role,'host_admin');
+   const dashboard=await admin.call('/admin/dashboard');
+   assert.equal(dashboard.status,200);
+   assert.equal(dashboard.data.products.filter((product:any)=>product.status==='published').length,12);
+   assert.ok(dashboard.data.products.some((product:any)=>product.id===first.id));
+   assert.equal((await vendor.call('/admin/dashboard')).status,403);
+ });
  await test('CSRF and unknown host protections reject unsafe requests',async()=>{assert.equal((await guest.call('/cart/items',{variantId:first.variants[0].id,quantity:1},'POST',{'X-CSRF-Token':''})).status,403);const status=await new Promise<number|undefined>((resolve,reject)=>{const r=httpRequest(base+'/api/health',{headers:{Host:'untrusted.example'}},res=>{res.resume();resolve(res.statusCode);});r.on('error',reject);r.end();});assert.equal(status,421);});
  await test('Guest two-vendor cart and exact discount/shipping quote',async()=>{for(const p of [first,second])assert.equal((await guest.call('/cart/items',{variantId:p.variants[0].id,quantity:1})).status,200);const r=await guest.call('/checkout/quote',{address,coupon:'WELCOME10'});assert.equal(r.status,200,JSON.stringify(r.data));quote=r.data;assert.equal(quote.groups.length,2);const subtotal=minor(first.variants[0].price)+minor(second.variants[0].price);assert.equal(minor(quote.subtotal),subtotal);assert.equal(minor(quote.discount),percent(subtotal,1000));assert.equal(minor(quote.total),subtotal-minor(quote.discount)+minor(quote.shipping)+minor(quote.tax));});
  await test('Checkout persists one parent order and replay is idempotent',async()=>{const body={address,provider:'mock',coupon:'WELCOME10',accessToken:access,total:'0.01',vendorId:randomUUID()};const a=await guest.call('/checkout',body,'POST',{'Idempotency-Key':idem});assert.equal(a.status,200,JSON.stringify(a.data));checkout=a.data;const b=await guest.call('/checkout',body,'POST',{'Idempotency-Key':idem});assert.equal(b.status,200,JSON.stringify(b.data));assert.equal(a.data.orderId,b.data.orderId);assert.equal((await query('SELECT COUNT(*) AS n FROM Orders WHERE idempotencyKey=@key',{key:idem}))[0].n,1);assert.equal((await query('SELECT COUNT(*) AS n FROM VendorOrders WHERE orderId=@id',{id:checkout.orderId}))[0].n,2);const r=await guest.call(`/orders/${checkout.orderId}`,undefined,undefined,{'X-Order-Access':access});order=r.data;assert.equal(order.total,quote.total);});
@@ -48,5 +59,273 @@ try{
 
  await test('PayPal tax allocation, mismatched captures, and repeated partial refunds reconcile exactly',async()=>{const {testPayPalTax}=await import('./paypal-tax-check.js');await testPayPalTax();});
  await test('In-app payment settings encrypt secrets, apply without restart, and enforce host/vendor roles',async()=>{const {testPaymentSettings}=await import('./payment-settings-check.js');await testPaymentSettings(admin,vendor,otherVendor,guest);});
+
+ await test('Listing galleries, variants, services, and paid downloads work end to end', async () => {
+   const dashboard = (await vendor.call('/vendor/dashboard')).data;
+   await query('UPDATE Vendors SET trusted=1 WHERE id=@id', {id: dashboard.vendor.id});
+   const shop = new Client();
+   await shop.boot();
+   const fixture = '%PDF-1.4\nTest download file\n';
+   const upload = new FormData();
+   upload.set('file', new Blob([fixture], {type:'application/pdf'}), 'guide.pdf');
+   const uploadResponse = await fetch(base+'/api/vendor/digital-assets', {
+     method: 'POST', headers: {'X-CSRF-Token': vendor.csrf, Cookie:[...vendor.jar].map(([key,value])=>`${key}=${value}`).join('; ')}, body: upload
+   });
+   assert.equal(uploadResponse.status, 200);
+   const asset = await uploadResponse.json();
+   const sku = randomUUID();
+   const images = [first.image, second.image];
+   const listing = {
+     name: 'Download fixture', itemType: 'digital', description: 'A PDF guide', category: first.category, currency: 'USD',
+     image: images[0], images, status: 'published', variants: [
+       {sku: sku+'-pdf', label: 'PDF', price: '19.00', stock: 0, digitalAssetId: asset.id},
+       {sku: sku+'-bundle', label: 'Bundle', price: '29.00', stock: 0, digitalAssetId: asset.id, image: images[1]}
+     ]
+   };
+   const missingFile = await vendor.call('/vendor/products', {...listing, variants:[{...listing.variants[0], digitalAssetId:undefined}]});
+   assert.equal(missingFile.status, 400);
+   const digitalListing = await vendor.call('/vendor/products', listing);
+   assert.equal(digitalListing.status, 200, JSON.stringify(digitalListing.data));
+   const productUrl = '/products/'+digitalListing.data.id;
+   const published = (await shop.call(productUrl)).data;
+   assert.deepEqual(published.images, images);
+   assert.equal(published.variants.length, 2);
+   assert.equal(published.variants[1].image, images[1]);
+   assert.equal(published.variants[1].digitalAssetId, undefined);
+   assert.equal(published.variants[1].digitalFilename, undefined);
+   const filtered = await shop.call('/products?itemType=digital');
+   assert.equal(filtered.status, 200);
+   assert.ok(filtered.data.items.some((product:any)=>product.id===published.id));
+   assert.ok(filtered.data.items.every((product:any)=>product.itemType==='digital'));
+   const [downloadVariant, removedVariant] = published.variants;
+   assert.equal((await shop.call('/cart/items', {variantId: removedVariant.id, quantity: 1})).status, 200);
+   const saved = await vendor.call('/vendor/products/'+published.id, {
+     ...listing, image: images[1], images: images.toReversed(), version: published.version,
+     variants:[{...listing.variants[0],id:downloadVariant.id}],removeVariantIds:[removedVariant.id]
+   }, 'PUT');
+   assert.equal(saved.status, 200, JSON.stringify(saved.data));
+   const updated = (await shop.call(productUrl)).data;
+   assert.equal(updated.image, images[1]);
+   assert.equal(updated.variants.length, 1);
+   assert.equal((await shop.call('/checkout/quote', {})).status, 409);
+   await shop.call('/cart/items', {variantId: removedVariant.id, quantity: 0});
+
+   const serviceListing = await vendor.call('/vendor/products', {
+     ...listing, name:'Service fixture', itemType:'service', variants:[{sku:sku+'-service', label:'One session', price:'110.00', stock:2}]
+   });
+   assert.equal(serviceListing.status, 200, JSON.stringify(serviceListing.data));
+   const service = (await shop.call('/products/'+serviceListing.data.id)).data;
+   const physical = (await vendor.call('/vendor/dashboard')).data.products.find((product:any) =>
+     product.status==='published'&&product.itemType==='physical'&&product.variants.some((variant:any)=>variant.available>0));
+   const physicalVariant = physical.variants.find((variant:any)=>variant.available>0);
+   assert.equal((await shop.call('/cart/items', {variantId:physicalVariant.id, quantity:1})).status, 200);
+   const physicalQuote = await shop.call('/checkout/quote', {address});
+   assert.equal(physicalQuote.status, 200, JSON.stringify(physicalQuote.data));
+   for (const variant of [downloadVariant,service.variants[0]]) {
+     assert.equal((await shop.call('/cart/items', {variantId:variant.id, quantity:1})).status, 200);
+   }
+   const mixedQuote = await shop.call('/checkout/quote', {address});
+   assert.equal(mixedQuote.status, 200, JSON.stringify(mixedQuote.data));
+   assert.equal(mixedQuote.data.shipping, physicalQuote.data.shipping);
+   const contact = {name:address.name,email:address.email};
+   assert.equal((await shop.call('/checkout/quote', {address:contact})).status, 400);
+   await shop.call('/cart/items', {variantId:physicalVariant.id, quantity:0});
+   const noShipping = await shop.call('/checkout/quote', {address:contact});
+   assert.equal(noShipping.status, 200, JSON.stringify(noShipping.data));
+   assert.equal(noShipping.data.shipping, '0.00');
+   assert.equal(noShipping.data.groups[0].method, 'none');
+
+   const accessToken = randomUUID()+randomUUID();
+   const orderHeaders = {'X-Order-Access':accessToken};
+   const created = await shop.call('/checkout', {address:contact, provider:'mock', accessToken}, 'POST', {'Idempotency-Key':randomUUID()});
+   assert.equal(created.status, 200, JSON.stringify(created.data));
+   const orderUrl = '/orders/'+created.data.orderId;
+   const pending = (await shop.call(orderUrl,undefined,'GET',orderHeaders)).data;
+   const downloadLine = pending.groups[0].lines.find((line:any)=>line.itemType==='digital');
+   const serviceLine = pending.groups[0].lines.find((line:any)=>line.itemType==='service');
+   const downloadUrl = base+'/api'+orderUrl+'/items/'+downloadLine.id+'/download';
+   assert.equal((await fetch(downloadUrl,{headers:orderHeaders})).status, 404);
+   assert.equal((await shop.call(orderUrl+'/simulate',{outcome:'success'},'POST',orderHeaders)).status, 200);
+   assert.equal((await fetch(downloadUrl)).status, 403);
+   const replaced = new FormData();
+   replaced.set('file', new Blob(['%PDF-1.4\nNew version\n'], {type:'application/pdf'}), 'updated-guide.pdf');
+   const replacementResponse = await fetch(base+'/api/vendor/digital-assets', {
+     method:'POST', headers:{'X-CSRF-Token':vendor.csrf,Cookie:[...vendor.jar].map(([key,value])=>`${key}=${value}`).join('; ')}, body:replaced
+   });
+   assert.equal(replacementResponse.status, 200);
+   const replacement = await replacementResponse.json();
+   const edited = await vendor.call('/vendor/products/'+published.id, {
+     ...listing, version:updated.version, variants:[{...listing.variants[0], id:downloadVariant.id, digitalAssetId:replacement.id}]
+   }, 'PUT');
+   assert.equal(edited.status, 200, JSON.stringify(edited.data));
+   const download = await fetch(downloadUrl,{headers:orderHeaders});
+   assert.equal(download.status, 200);
+   assert.match(download.headers.get('content-disposition')||'', /attachment.*guide\.pdf/);
+   assert.equal(await download.text(), fixture);
+   const groupId = pending.groups[0].id;
+   assert.equal((await vendor.call(`/vendor/orders/${groupId}/fulfill`,{state:'accepted'})).status, 409);
+   const serviceUrl = `/vendor/orders/${groupId}/items/${serviceLine.id}/complete-service`;
+   assert.equal((await otherVendor.call(serviceUrl,{})).status, 404);
+   assert.equal((await vendor.call(serviceUrl,{})).status, 200);
+   const complete = (await shop.call(orderUrl,undefined,'GET',orderHeaders)).data;
+   assert.equal(complete.groups[0].fulfillmentState, 'delivered');
+   assert.ok(complete.groups[0].lines.find((line:any)=>line.id===serviceLine.id).completedAt);
+   assert.equal((await query('SELECT stock FROM ProductVariants WHERE id=@id',{id:service.variants[0].id}))[0].stock, 1);
+ });
+
+ await test('Rentals charge for duration and protect overlapping stock through payment', async () => {
+   const sku = randomUUID();
+   const listing = {
+     name:'Rental fixture',description:'Scheduled equipment rental',category:first.category,currency:'USD',image:first.image,
+     itemType:'rental',status:'published',data:{rental:{unit:'hour',minDuration:2,maxDuration:8}},
+     variants:[{label:'One kit',sku,price:'12.50',stock:1}]
+   };
+   const badRules = await vendor.call('/vendor/products',{...listing,data:{rental:{unit:'week',minDuration:4,maxDuration:3}}});
+   assert.equal(badRules.status,400);
+   const saved = await vendor.call('/vendor/products',listing);
+   assert.equal(saved.status,200,JSON.stringify(saved.data));
+   const product = (await vendor.call('/products/'+saved.data.id)).data;
+   const variantId = product.variants[0].id;
+   assert.deepEqual(product.data.rental,listing.data.rental);
+   const start = Date.now()+48*60*60*1000;
+   const period = {unit:'hour',duration:2,startsAt:new Date(start).toISOString()};
+   const contact = {name:address.name,email:address.email};
+   const buyer = new Client(), otherBuyer = new Client();
+   await buyer.boot();
+   await otherBuyer.boot();
+   const setRental = (client:Client,rental?:typeof period) => client.call('/cart/items',{variantId,quantity:1,rental});
+   assert.equal((await setRental(buyer)).status,400);
+   assert.equal((await setRental(buyer,{...period,duration:1})).status,400);
+   assert.equal((await setRental(buyer,{...period,unit:'day'})).status,409);
+   for(const client of [buyer,otherBuyer]){
+     const added = await setRental(client,period);
+     assert.equal(added.status,200,JSON.stringify(added.data));
+   }
+   const handoff = await buyer.call('/cart/handoff',{});
+   const token = new URL(handoff.data.url).searchParams.get('token');
+   const restored = new Client();
+   await restored.boot();
+   assert.equal((await restored.call('/cart/handoff/accept',{token})).status,200);
+   const priced = await restored.call('/checkout/quote',{address:contact});
+   assert.equal(priced.status,200,JSON.stringify(priced.data));
+   assert.equal(priced.data.subtotal,'25.00');
+   assert.equal(priced.data.shipping,'0.00');
+   assert.equal(priced.data.groups[0].lines[0].rental.endsAt,new Date(start+2*60*60*1000).toISOString());
+
+   async function checkoutRental(client:Client){
+     const accessToken = randomUUID()+randomUUID();
+     const response = await client.call('/checkout',{address:contact,provider:'mock',accessToken},'POST',{'Idempotency-Key':randomUUID()});
+     return {client,response,headers:{'X-Order-Access':accessToken}};
+   }
+   const attempts = await Promise.all([checkoutRental(buyer),checkoutRental(otherBuyer)]);
+   assert.deepEqual(attempts.map(a=>a.response.status).sort(),[200,409],JSON.stringify(attempts.map(a=>a.response.data)));
+   const winner = attempts.find(a=>a.response.status===200)!;
+   const waiting = attempts.find(a=>a.response.status===409)!.client;
+   const orderUrl = '/orders/'+winner.response.data.orderId;
+   assert.equal((await waiting.call('/checkout/quote',{})).status,409);
+   const nextPeriod = {...period,startsAt:new Date(start+2*60*60*1000).toISOString()};
+   assert.equal((await setRental(waiting,nextPeriod)).status,200);
+
+   const blockedStockEdit = await vendor.call('/vendor/products/'+product.id,{
+     ...listing,version:product.version,variants:[{...listing.variants[0],id:variantId,stock:0}]
+   },'PUT');
+   assert.equal(blockedStockEdit.status,409);
+   const paid = await winner.client.call(orderUrl+'/simulate',{outcome:'success'},'POST',winner.headers);
+   assert.equal(paid.status,200,JSON.stringify(paid.data));
+   const order = await winner.client.call(orderUrl,undefined,'GET',winner.headers);
+   assert.equal(order.data.groups[0].lines[0].rentalState,'confirmed');
+   assert.equal((await query('SELECT stock FROM ProductVariants WHERE id=@id',{id:variantId}))[0].stock,1);
+
+   const cancelled = await checkoutRental(waiting);
+   assert.equal(cancelled.response.status,200,JSON.stringify(cancelled.response.data));
+   const cancelledUrl = '/orders/'+cancelled.response.data.orderId;
+   assert.equal((await waiting.call(cancelledUrl+'/simulate',{outcome:'failure'},'POST',cancelled.headers)).status,200);
+   assert.equal((await setRental(restored,nextPeriod)).status,200);
+   const replacement = await checkoutRental(restored);
+   assert.equal(replacement.response.status,200,JSON.stringify(replacement.response.data));
+   const late = await waiting.call(cancelledUrl+'/simulate',{outcome:'success'},'POST',cancelled.headers);
+   assert.equal(late.status,200,JSON.stringify(late.data));
+   const lateOrder = await waiting.call(cancelledUrl,undefined,'GET',cancelled.headers);
+   assert.equal(lateOrder.data.state,'needs_attention');
+   assert.equal(lateOrder.data.groups[0].lines[0].rentalState,'unavailable');
+ });
+ await test('Website drafts and artwork are private until published, including the default locale', ()=>testWebsite(base,admin,vendor,guest,first));
+ await test('Shop pagination returns complete pages and honors the configured limits', ()=>testShopPagination(guest,first));
+ await test('Popular products use paid sales and consented views from distinct sessions',async()=>{
+   const c=new Client(), other=new Client();
+   await c.boot();await other.boot();
+   const event=(client:Client,productId:string,consent=true)=>client.call('/analytics/event',{kind:'product_view',productId,consent});
+   assert.equal((await event(c,first.id,false)).status,400);
+   for (let n=0;n<3;n++) assert.equal((await event(c,first.id)).status,200);
+   for (const client of [c,other]) assert.equal((await event(client,second.id)).status,200);
+   assert.equal((await event(c,randomUUID())).status,200);
+   const popular=await c.call('/products/popular');
+   assert.equal(popular.status,200,JSON.stringify(popular.data));
+   assert.deepEqual(popular.data.mostViewed.map((row:any)=>row.id),[second.id,first.id]);
+   assert.ok(popular.data.bestSellers.some((row:any)=>row.id===second.id));
+ });
+ await test('Account favorites persist and stay scoped to their owner',async()=>{
+   const customer=new Client();
+   await customer.as('customer');
+   assert.equal((await customer.call('/account/wishlist',{productId:first.id,saved:true})).status,200);
+   assert.ok((await customer.boot()).savedProductIds.includes(first.id));
+   assert.deepEqual((await vendor.boot()).savedProductIds,[]);
+   assert.deepEqual((await guest.boot()).savedProductIds,[]);
+   assert.equal((await customer.call('/account/wishlist',{productId:first.id,saved:false})).status,200);
+   assert.deepEqual((await customer.boot()).savedProductIds,[]);
+ });
+ await test('Buy now checks out one cart line and preserves other cart items',async()=>{
+   const c=new Client();await c.boot();
+   const variantId=first.variants[0].id, otherVariant=second.variants[0].id;
+   for (const id of [variantId,otherVariant,variantId]) {
+     assert.equal((await c.call('/cart/items',{variantId:id,quantity:1,increment:true})).status,200);
+   }
+   assert.equal((await c.call('/checkout/quote',{variantId:randomUUID()})).status,400);
+   const selected=await c.call('/checkout/quote',{address,variantId});
+   assert.equal(selected.status,200,JSON.stringify(selected.data));
+   assert.deepEqual(selected.data.groups.flatMap((group:any)=>group.lines.map((line:any)=>[line.variantId,line.quantity])),[[variantId,2]]);
+   const accessToken=randomUUID()+randomUUID();
+   const order=await c.call('/checkout',{address,provider:'mock',accessToken,variantId},'POST',{'Idempotency-Key':randomUUID()});
+   assert.equal(order.status,200,JSON.stringify(order.data));
+   const paid=await c.call(`/orders/${order.data.orderId}/simulate`,{outcome:'success'},'POST',{'X-Order-Access':accessToken});
+   assert.equal(paid.data.state,'paid');
+   assert.deepEqual((await c.call('/cart')).data.items.map((line:any)=>line.variantId),[otherVariant]);
+ });
+ await test('Public demo payments leave inventory, orders and seller notifications untouched',async()=>{
+   const c=new Client();await c.boot();
+   const variantId=first.variants[0].id;
+   const control='/admin/providers/demo';
+   const cartItem={variantId,quantity:1};
+   const state=async()=>(await query(`
+     SELECT pv.stock,pv.reserved,(SELECT COUNT(*) FROM Orders) AS orders,
+       (SELECT COUNT(*) FROM LedgerEntries) AS ledger,(SELECT COUNT(*) FROM OutboxMessages) AS messages
+     FROM ProductVariants pv WHERE pv.id=@variant
+   `,{variant:variantId}))[0];
+   await query('UPDATE Vendors SET paymentEligible=0 WHERE id=@id',{id:first.vendorId});
+   try {
+     assert.equal((await c.call('/checkout/demo',{variantId})).status,403);
+     assert.equal((await c.call('/cart/items',cartItem)).status,404);
+     assert.equal((await vendor.call(control,{enabled:true,currencies:[]})).status,403);
+     assert.equal((await admin.call(control,{enabled:true,currencies:[]})).status,200);
+     assert.equal((await c.boot()).demoCheckout,true);
+     assert.equal((await c.call('/cart/items',cartItem)).status,200);
+     assert.equal((await c.call('/checkout/quote',{variantId})).status,400);
+     assert.equal((await c.call('/checkout',{provider:'mock',variantId,address})).status,403);
+     assert.equal((await c.call('/checkout/demo',{variantId,address})).status,400);
+     const before=await state();
+     const demo=await c.call('/checkout/demo',{variantId});
+     assert.equal(demo.status,200,JSON.stringify(demo.data));
+     assert.equal(demo.data.demo,true);
+     assert.equal(demo.data.orderId,undefined);
+     assert.deepEqual(await state(),before);
+     assert.deepEqual((await c.call('/cart')).data.items.map((line:any)=>line.variantId),[variantId]);
+   } finally {
+     await admin.call(control,{enabled:false,currencies:[]});
+     await query('UPDATE Vendors SET paymentEligible=1 WHERE id=@id',{id:first.vendorId});
+   }
+   assert.equal((await c.boot()).demoCheckout,false);
+ });
+ await test('Mixed galleries enforce ownership, preserve media after a failed upload, and promote the next cover', ()=>testMixedGallery(base,vendor,otherVendor,guest,first));
+ await test('Repeating the gallery migration preserves website revisions and existing image order', ()=>testRepeatGalleryMigration(guest,first));
  await test('Suspended sellers cannot accept new sales',async()=>{const c=new Client();await c.boot();const r=await admin.call(`/admin/vendors/${first.vendorId}/review`,{status:'suspended',feedback:'Test suspension',trusted:true});assert.equal(r.status,200);assert.equal((await c.call('/cart/items',{variantId:first.variants[0].id,quantity:1})).status,404);});
 }catch{process.exitCode=1;}finally{server.close();await closeDb();await mkdir('test-results',{recursive:true});await writeFile('test-results/integration.json',JSON.stringify({database:process.env.SQL_DATABASE,providerMode:'mock payments and intercepted PayPal HTTP fixtures; no provider sandbox credentials',results},null,2));console.log(`${results.filter(r=>r.status==='passed').length}/${results.length} integration checks passed. Database retained for inspection: ${process.env.SQL_DATABASE}`);}

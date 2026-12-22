@@ -1,4 +1,4 @@
-﻿import {resolveTxt,resolveCname,lookup} from 'node:dns/promises';
+import {resolveTxt,resolveCname,lookup} from 'node:dns/promises';
 import {connect} from 'node:tls';
 import {BlockList} from 'node:net';
 import {query} from '../db.js';

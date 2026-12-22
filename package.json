@@ -62,5 +62,9 @@
   "engines": {
     "node": "24.x",
     "npm": ">=10"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "msnodesqlv8@5.6.0": true
   }
 }

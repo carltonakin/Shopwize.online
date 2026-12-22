@@ -1,4 +1,4 @@
-﻿import {describe,it,expect,vi} from 'vitest';
+import {describe,it,expect,vi} from 'vitest';
 import {readFileSync} from 'node:fs';
 import mssql from 'mssql';
 import {databaseConfig,migrationDatabase} from '../server/database-config.js';

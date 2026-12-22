@@ -1,0 +1,32 @@
+/* Shopwize defaults: confident green, near-black, and warm gold. */
+:root {
+  --palette-primary: #0b6b3a;
+  --palette-secondary: #11130f;
+  --palette-accent: #d4af37;
+  --palette-background: #ffffff;
+  --palette-surface: #ffffff;
+  --palette-text: #171a17;
+  --palette-links: #0b5d35;
+  --palette-buttons: var(--palette-secondary);
+  --palette-hover: var(--palette-primary);
+  --palette-focus: var(--palette-accent);
+  --brand-cart-border: #b89224;
+  --brand-cart-badge: var(--palette-accent);
+
+  --brand-primary: var(--palette-primary);
+  --brand-accent: var(--palette-accent);
+  --brand-link: var(--palette-links);
+  --brand-button: var(--palette-buttons);
+  --brand-button-hover: var(--palette-hover);
+}
+
+:root, [data-site-has-primary] {
+  --brand-border: color-mix(in srgb, var(--brand-primary) 17%, white);
+  --brand-tint: color-mix(in srgb, var(--brand-primary) 6%, white);
+  --brand-photo-shade: color-mix(in srgb, var(--brand-button) 55%, var(--brand-primary));
+}
+
+:root, [data-site-has-accent] {
+  --brand-warm-border: color-mix(in srgb, var(--brand-accent) 45%, white);
+  --brand-warm-tint: color-mix(in srgb, var(--brand-accent) 13%, white);
+}

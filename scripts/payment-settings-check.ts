@@ -1,4 +1,4 @@
-﻿import assert from 'node:assert/strict';
+import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
 import {query,parse} from '../server/db.js';
 import {loadPaymentSettings} from '../server/payments/settings.js';

@@ -1,62 +1,65 @@
 # Shopwize
 
-A local multi-vendor marketplace built with Node.js/TypeScript, Express, React, Vite, and **Microsoft SQL Server**. Includes a working storefront, seller and host workspaces, and a transactional multi-vendor checkout.
+Shopwize is a multi-vendor marketplace built with Node.js 24, TypeScript, Express, React, Vite, and Microsoft SQL Server. It includes a storefront, seller workspaces, host administration, multi-vendor checkout, shipping, returns, payments, and settlement workflows.
 
-The supplied specification was used as the implementation brief. The workspace was empty; a new project was created with your authorization. No existing application or customer data was replaced.
+## Local setup
 
-## Start locally
+This copy is configured for the local `SQLEXPRESS` instance with Windows authentication:
 
-Prerequisites: Node.js 24 LTS, Microsoft SQL Server, and (for Windows trusted authentication) Microsoft ODBC Driver 17 or 18 for SQL Server. The local workspace is already installed and configured for the existing local SQL Server instance.
+- server: `localhost\SQLEXPRESS`
+- database: `ShopwizeDev`
+- frontend: `http://localhost:5173`
+- API: `http://127.0.0.1:3000`
 
-```powershell
-npm ci
-# On a fresh checkout only: copy .env.example to .env and configure SQL Server.
-npm run db:migrate
-npm run db:seed
-npm run dev
-```
-
-Open **http://localhost:5173**. API health: http://127.0.0.1:3000/api/health.
-
-Run background processing in a second terminal:
+Prerequisites are Node.js 24 LTS, Microsoft SQL Server/SQL Express, and Microsoft ODBC Driver 17 or 18 for SQL Server.
 
 ```powershell
-npm run worker
+npm.cmd ci --include=optional
+npm.cmd run db:migrate
+npm.cmd run db:seed
+npm.cmd run dev
 ```
 
-Use **My account → development sign-in** to try customer, two seller accounts, and host administrator roles. Development shortcuts require loopback binding and are rejected in production. Random seed passwords are written to ignored `.local/demo-credentials.json`. The seed refuses production use and is additive; it does not reset tables.
+The checked-in `.env.example` is the safe template. The active local `.env` is ignored by Git. Demo sign-in and the local payment simulator are enabled only in development and only on loopback.
 
-## Try the checkout
-
-1. Add products from Form & Field and Everyday Studio.
-2. Open the bag and continue to checkout. Enter a US demo address; optionally use `WELCOME10`.
-3. Review each store's delivery options and the full server-calculated amount.
-4. Choose the **local simulator**. Test success, failure, and partial seller payment from the order page.
-5. Sign in as the appropriate seller to accept, pack, ship, and track the scoped order. Item-level shipping and cancellation are under Manage.
-6. Request an item return from the customer order link. The seller receives it with an explicit stock disposition; host finance processes the refund.
-
-The simulator moves **no money**. Stripe/PayPal adapters are implemented but no real provider sandbox purchase or live transaction was performed. WooPayments is visibly unavailable because this project has no WooCommerce installation.
-
-## Checks
+Run the background worker in a second terminal:
 
 ```powershell
-npm run test
-npm run test:integration
-npm run lint
-npm run build
+npm.cmd run worker
 ```
 
-Integration tests create a fresh `ShopwizeTest_<timestamp>` SQL Server database, apply all migrations, seed fixtures, and call the actual Express API over loopback HTTP. The database is retained for inspection; no automatic drop is performed. Results are saved to `test-results/integration.json` and summarized in [docs/VALIDATION.md](docs/VALIDATION.md).
+## Validation
 
-## SmarterASP.NET hosting
+```powershell
+npm.cmd run test
+npm.cmd run lint
+npm.cmd run build
+```
 
-SmarterASP.NET builds this project with Railpack on Linux, then extracts the files onto **Windows IIS**. Follow the [Windows IIS activation and startup guide](docs/SMARTERASP_IIS.md). The Node.js application startup file is `server.cjs`; GitHub Deploy keeps build `npm run build` and start `npm start`. The build also packages Windows dependencies and a verified Node 24 executable. Configure private SQL-login settings from [.env.production.example](.env.production.example) in the website application pool. Earlier build errors are recorded in [RAILPACK_FIX.md](docs/RAILPACK_FIX.md).
+`npm.cmd run test:integration` creates and retains an isolated `ShopwizeTest_<timestamp>` SQL Server database for inspection.
 
-## Delivery notes
+## SmarterASP.NET production
 
-- [Feature status and known limits](docs/FEATURE_STATUS.md)
-- [Provider configuration and sandbox checklist](docs/PAYMENTS.md)
-- [Deployment, DNS/TLS, worker operations, backup and recovery](docs/DEPLOYMENT.md)
-- [Architecture, financial rules and changed files](docs/ARCHITECTURE.md)
+Production is configured for SmarterASP.NET's Windows IIS runtime and provider-managed Microsoft SQL Server:
 
-The development `.env`, local media, email previews, credentials, logs, databases, and build dependencies are not source artifacts. Do not publish `.local` or `.env`.
+- `server.cjs` is the startup file.
+- `web.config` launches the packaged Node runtime through IIS `httpPlatformHandler`.
+- `railpack.json` builds the Windows deployment bundle.
+- `.env.production.example` lists the application-pool environment variables.
+- production uses a SQL login, encrypted transport, and `SQL_CREATE_DATABASE=false`.
+
+Before deployment, replace every placeholder in `.env.production.example`, set those values privately in SmarterASP.NET, run the database migrations against the assigned database, and keep `DEMO_AUTH_ENABLED` and `MOCK_PAYMENTS_ENABLED` disabled.
+
+See [docs/SMARTERASP_IIS.md](docs/SMARTERASP_IIS.md) for the deployment checklist and [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for operations, backups, DNS, and TLS.
+
+## Website design and listing galleries
+
+Sign in as a host admin and open **Admin → Website design**. Set the default storefront language and branding, then edit templates by page, section, and element. Navigation menus and categories are edited in the same workspace. Save a draft, open a desktop or mobile preview, and select **Publish website** to let visitors see the changes. A visitor’s saved language choice takes priority over the published default.
+
+Sellers can manage the photo and video gallery under **Seller workspace → Products → Add product or Edit**. Uploaded images and video posters use JPEG, PNG, or WebP input. Video uses MP4 or WebM. The default limits are 18 assets per listing, 6 MB per image, and 24 MB per video. Set `LISTING_MEDIA_MAX_COUNT`, `LISTING_IMAGE_MAX_MB`, or `LISTING_VIDEO_MAX_MB` to change them. The respective maximums are 40 assets, 12 MB, and 64 MB.
+
+Migration `010_website_and_listing_media.sql` is additive. Back up SQL Server and the site’s `.local` storage, run `npm.cmd run db:migrate`, and deploy the rebuilt app. Preserve `.local/gallery-media` across IIS releases. The site process needs read and write access to that directory.
+
+To undo a content change, edit and publish the draft again. To reverse a category reassignment, use the pre-release backup to identify the original assignments. For an application rollback, redeploy the previous bundle and keep the additive schema and uploaded files. Restore legacy cover URLs from the backup where the previous bundle needs them. Back up the current database before any data restore.
+
+Never publish `.env`, `.local`, `runtime` logs, test results, or payment/database credentials.
