@@ -8,6 +8,7 @@ import { query,transaction,parse,closeDb } from './db.js';
 import { config } from './config.js';
 import { provider,stripeReverse,stripeClient,paypalApi } from './payments/providers.js';
 import { applyCaptures,releaseOrder } from './services/checkout.js';
+import {removeExpiredDemoOrders} from './services/demo-checkout.js';
 import { processRefund } from './services/returns.js';
 import { amount,minor } from './money.js';
 import { id,token,hash } from './util.js';
@@ -34,6 +35,7 @@ async function deliver(message:any){const data=parse(message.data);if(message.ty
 export async function tick(){return withPaymentSettings(await loadPaymentSettings(),runTick);}
 async function runTick(){
  await monitorDomains();
+ await removeExpiredDemoOrders();
  const abandoned=await query("SELECT TOP 20 c.* FROM Carts c WHERE c.consent=1 AND c.email IS NOT NULL AND c.updatedAt<DATEADD(hour,-24,SYSUTCDATETIME()) AND c.updatedAt>DATEADD(day,-7,SYSUTCDATETIME()) AND EXISTS(SELECT 1 FROM CartItems ci WHERE ci.cartId=c.id) AND NOT EXISTS(SELECT 1 FROM OutboxMessages m WHERE m.source=CONCAT('recovery:',CONVERT(varchar(36),c.id)))");
  for(const cart of abandoned){await transaction(async tx=>{const source=`recovery:${cart.id}`;if((await query('SELECT id FROM OutboxMessages WITH(UPDLOCK,HOLDLOCK) WHERE source=@source',{source},tx)).length)return;const restore=token(),optout=token();const items=await query('SELECT variantId,quantity,rentalSelection FROM CartItems WHERE cartId=@id',{id:cart.id},tx);for(const [purpose,value,payload] of [['cart_handoff',restore,items.map(({rentalSelection,...item})=>({...item,rental:parse(rentalSelection,null)}))],['recovery_optout',optout,{cartId:cart.id}]] as [string,string,unknown][]){await query('INSERT INTO AccessTokens(id,tokenHash,purpose,data,expiresAt) VALUES(@id,@hash,@purpose,@data,DATEADD(day,7,SYSUTCDATETIME()))',{id:id(),hash:hash(value),purpose,data:payload},tx);}await query("INSERT INTO OutboxMessages(id,type,source,data) VALUES(@id,'email',@source,@data)",{id:id(),source,data:{to:cart.email,subject:'Your good finds are still here',text:`You asked for a reminder. Return to your bag: ${config.checkoutOrigin}/handoff?token=${restore} . Stop reminders: ${config.origin}/unsubscribe?token=${optout}`}},tx);});}
  const events=await query("UPDATE TOP(20) WebhookEvents WITH(READPAST,UPDLOCK) SET state='processing',attempts=attempts+1,nextAttemptAt=DATEADD(minute,5,SYSUTCDATETIME()) OUTPUT inserted.* WHERE (state='pending' OR (state='processing' AND nextAttemptAt<SYSUTCDATETIME())) AND nextAttemptAt<=SYSUTCDATETIME() AND attempts<8");

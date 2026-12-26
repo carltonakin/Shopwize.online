@@ -21,6 +21,7 @@ import { session,signIn,register,authenticated,admin,vendorScope,getCart,audit }
 import {operations} from './services/operations.js';
 import { market,listProducts } from './services/marketplace.js';
 import { cartItems,quote,createCheckout,requireOrderAccess,orderDetails,applyCaptures,releaseOrder } from './services/checkout.js';
+import {createDemoOrder,demoOrder} from './services/demo-checkout.js';
 import {rentalCapacity, rentalSelection, rentalWindow} from './services/rentals.js';
 import { demoCheckoutAvailable,provider,providerInfo } from './payments/providers.js';
 import { requestReturn,prepareRefund,processRefund } from './services/returns.js';
@@ -95,6 +96,27 @@ app.post('/api/checkout/demo',async(req,res)=>{
   const input=z.object({variantId:z.uuid().optional()}).strict().parse(req.body);
   const demo=await quote(await getCart(req,res),input,undefined,true);
   res.set('Cache-Control','no-store').json({demo:true,total:demo.total,currency:demo.currency});
+});
+app.post('/api/checkout/demo/quote',async(req,res)=>{
+  assert(!req.tenant,'Continue to secure Shopwize checkout using cart handoff.');
+  assert(demoCheckoutAvailable(),'Demo checkout is not available.',403);
+  res.set('Cache-Control','no-store').json(await quote(await getCart(req,res),quoteInput.parse(req.body),undefined,true));
+});
+app.post('/api/checkout/demo/orders',async(req,res)=>{
+  assert(!req.tenant,'Continue to secure Shopwize checkout using cart handoff.');
+  assert(demoCheckoutAvailable(),'Demo checkout is not available.',403);
+  const {accessToken,...input}=quoteInput.extend({address,accessToken:z.string().min(40).max(100)}).strict().parse(req.body);
+  const key=z.uuid().parse(req.get('idempotency-key'));
+  res.set('Cache-Control','no-store').json(await createDemoOrder(await getCart(req,res),input,key,accessToken));
+});
+app.get('/api/checkout/demo/orders/:id',async(req,res)=>{
+  assert(!req.tenant,'Test orders are available on the central checkout.',403);
+  res.set('Cache-Control','no-store').json(await demoOrder(req.params.id,req.get('x-order-access')));
+});
+app.post('/api/checkout/demo/orders/:id/simulate',async(req,res)=>{
+  assert(!req.tenant,'Test orders are available on the central checkout.',403);
+  const {outcome}=z.object({outcome:z.enum(['success','failure','partial'])}).strict().parse(req.body);
+  res.set('Cache-Control','no-store').json(await demoOrder(req.params.id,req.get('x-order-access'),outcome));
 });
 app.post('/api/checkout',async(req,res)=>{assert(!req.tenant,'Continue to secure Shopwize checkout using cart handoff.');assert(!demoCheckoutAvailable(),'Use demo checkout until live payments are available.',403);const p=quoteInput.extend({address,provider:z.enum(['stripe','paypal','mock']),accessToken:z.string().min(40).max(100),referral:z.string().max(50).optional()}).parse(req.body);const key=z.string().min(20).max(100).parse(req.get('idempotency-key'));res.json(await createCheckout(await getCart(req,res),req.user?.id||null,p,key));});
 app.get('/api/orders/:id',async(req,res)=>res.json(await orderDetails(await requireOrderAccess(String(req.params.id),req.get('x-order-access'),req.user?.id))));

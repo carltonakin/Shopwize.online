@@ -134,6 +134,7 @@ export const spanish: Readonly<Record<string, string>> = {
   "Turn on demo checkout": "Activar la compra de demostración",
   "Run demo payment": "Simular el pago",
   "Demo payment complete": "Pago de demostración completado",
+  "Test payment complete. No money was charged and no order was sent to sellers.": "Pago de prueba completado. No se realizó ningún cobro ni se envió un pedido a los vendedores.",
   "Demo checkout is not available.": "La compra de demostración no está disponible.",
   "Use demo checkout until live payments are available.": "Usa la compra de demostración hasta que estén disponibles los pagos reales.",
   "Best sellers": "Más vendidos",
