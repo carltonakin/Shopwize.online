@@ -66,20 +66,57 @@ export async function testPaymentSettings(admin:Client,vendor:Client,otherVendor
   view=(await admin.call('/admin/payment-settings')).data;
   assert.equal((await admin.call('/admin/payment-settings/paypal',{...payload,version:view.scopes.paypal.version,values:{...payload.values,PAYPAL_ENVIRONMENT:'live'}},'PUT')).status,409,'Mode changes must preserve access to existing payments');
   assert.equal((await admin.call('/admin/payment-settings/paypal',{...payload,version:view.scopes.paypal.version,secrets:{PAYPAL_CLIENT_SECRET:null}},'PUT')).status,409);
-  let tokenRequests=0,merchantTracking=vendorId;
+  assert.equal((await admin.call('/admin/payment-settings/paypal',{...payload,version:view.scopes.paypal.version,values:{...payload.values,PAYPAL_WEBHOOK_ID:'https://api-m.paypal.com'}},'PUT')).status,400);
+  assert.equal((await guest.call('/webhooks/paypal')).status,405);
+  let tokenRequests=0,merchantTracking=vendorId,referralStatus=403,sendActionLink=false;
+  let scope='https://uri.paypal.com/services/applications/webhooks';
+  let statusLookups=0;
   globalThis.fetch=async(input,init)=>{
     const url=new URL(String(input));
     if(url.origin==='https://api-m.sandbox.paypal.com'){
       if(url.pathname==='/v1/oauth2/token'){
         tokenRequests++;assert.equal((init?.headers as Record<string,string>).Authorization,'Basic '+Buffer.from('client-fixture:paypal-secret-fixture').toString('base64'));
-        return new Response(JSON.stringify({access_token:'fixture-token'}),{status:200});
+        return new Response(JSON.stringify({access_token:'fixture-token',scope}),{status:200});
       }
-      if(url.pathname.includes('/merchant-integrations'))return new Response(JSON.stringify({merchant_id:'preference-fixture',tracking_id:merchantTracking,payments_receivable:true,primary_email_confirmed:true}),{status:200});
+      if(url.pathname==='/v1/notifications/webhooks/webhook-fixture'){
+        return Response.json({url:'http://localhost:5173/api/webhooks/paypal'});
+      }
+      if(url.pathname==='/v2/customer/partner-referrals'){
+        assert.equal(init?.method,'POST');
+        const referral=JSON.parse(String(init?.body));
+        assert.equal(referral.tracking_id,vendorId);
+        assert.equal(referral.partner_config_override.return_url,'http://localhost:5173/vendor?paypal=returned');
+        if(referralStatus===403)return Response.json({debug_id:'fixture-denied',message:'private PayPal error details'},{status:403});
+        return Response.json({links:sendActionLink?[{rel:'action_url',href:'https://www.sandbox.paypal.com/bizsignup/partner/entry'}]:[]},{status:201});
+      }
+      if(url.searchParams.has('tracking_id')){
+        assert.equal(url.searchParams.get('tracking_id'),vendorId);
+        return Response.json({merchant_id:'preference-fixture',tracking_id:merchantTracking});
+      }
+      if(url.pathname.endsWith('/merchant-integrations/preference-fixture')){
+        statusLookups++;
+        return Response.json({merchant_id:'preference-fixture',tracking_id:merchantTracking,payments_receivable:true,primary_email_confirmed:true});
+      }
       throw new Error('Unexpected provider request');
     }
     return oldFetch(input,init);
   };
   result=await admin.call('/admin/payment-settings/paypal/test',{});assert.equal(result.status,200,JSON.stringify(result.data));assert.equal(tokenRequests,1);
+  assert.match(result.data.message,/missing the Partner Referrals permission/);
+  assert.match(result.data.message,/registered webhook URL matches/);
+  assert(!JSON.stringify(result.data).includes('fixture-token'));
+  scope+=' https://uri.paypal.com/services/customer/partner-referrals/readwrite';
+  assert.match((await admin.call('/admin/payment-settings/paypal/test',{})).data.message,/has the Partner Referrals permission/);
+  const denied=await vendor.call('/vendor/onboarding/paypal',{});
+  assert.equal(denied.status,502);
+  assert.match(denied.data.error,/refused seller onboarding \(403\).*fixture-denied/);
+  assert(!denied.data.error.includes('private PayPal error details'));
+  referralStatus=201;
+  assert.match((await vendor.call('/vendor/onboarding/paypal',{})).data.error,/did not return a signup link/);
+  sendActionLink=true;
+  const referral=await vendor.call('/vendor/onboarding/paypal',{});
+  assert.equal(referral.status,200,JSON.stringify(referral.data));
+  assert.equal(new URL(referral.data.url).origin,'https://www.sandbox.paypal.com');
 
   const ownerView=await vendor.call('/vendor/payment-settings');assert.equal(ownerView.status,200);assert.equal(ownerView.data.canEdit,true);
   const otherBefore=(await otherVendor.call('/vendor/payment-settings')).data;
@@ -93,12 +130,11 @@ export async function testPaymentSettings(admin:Client,vendor:Client,otherVendor
   assert.equal((await vendor.call('/vendor/payment-settings/paypal',{enabled:true},'PUT')).status,403);
   assert.equal((await vendor.call('/vendor/payment-settings/paypal/manage',{})).status,403);
   await query("UPDATE VendorMembers SET role='owner' WHERE vendorId=@vendor AND userId=(SELECT ownerId FROM Vendors WHERE id=@vendor)",{vendor:vendorId});
-  const account=(await query("SELECT id FROM ProviderAccounts WHERE vendorId=@vendor AND provider='paypal'",{vendor:vendorId}))[0];
-  if(!account)await query("INSERT INTO ProviderAccounts(id,vendorId,provider,externalId,chargesEnabled,payoutsEnabled) VALUES(@id,@vendor,'paypal','preference-fixture',1,1)",{id:randomUUID(),vendor:vendorId});
   merchantTracking=otherId;
   assert.equal((await vendor.call('/vendor/payment-settings/paypal/refresh',{})).status,409,'A provider response for another store must not be accepted');
   merchantTracking=vendorId;
   result=await vendor.call('/vendor/payment-settings/paypal/refresh',{});assert.equal(result.status,200,JSON.stringify(result.data));assert.equal(result.data.chargesEnabled,true);assert.equal(result.data.payoutsEnabled,true);
+  assert.equal(statusLookups,1,'The tracking lookup must be followed by a seller status request');
   const refreshed=(await vendor.call('/vendor/payment-settings')).data.accounts.find((a:any)=>a.provider==='paypal');assert.equal(refreshed.enabled,false,"Refreshing verification must preserve the owner's acceptance preference");assert.equal(refreshed.connected,true);
   result=await vendor.call('/vendor/payment-settings/paypal/manage',{});assert.equal(result.status,200);assert.equal(new URL(result.data.url).origin,'https://www.sandbox.paypal.com');
   assert.equal((await vendor.call('/vendor/payment-settings',{country:'CA'},'PUT')).status,409);

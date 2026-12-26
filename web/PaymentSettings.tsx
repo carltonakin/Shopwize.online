@@ -82,11 +82,31 @@ function PaymentSettingForm({scope,setting,provider,onSave}:{scope:string;settin
  </form>;
 }
 
-export function VendorPaymentSettings({action}:{action:any}){
+export function VendorPaymentSettings({action,paypalReturned}:{action:any;paypalReturned:boolean}){
  const [data,setData]=useState<any>(null),[country,setCountry]=useState(''),[error,setError]=useState(''),[busy,setBusy]=useState(''),[notice,setNotice]=useState('');
- async function reload(){const r=await api('/vendor/payment-settings');setData(r);setCountry(r.country||'');}
- useEffect(()=>{reload().catch(e=>setError(e.message));},[]);
- async function change(path:string,body:any={},method='POST',redirect=false){setError('');setNotice('');setBusy(path);try{const result=await action(path,body,method);await reload();if(redirect&&result.url)window.location.assign(result.url);else setNotice('Payment settings updated.');}catch(e:any){setError(e.message);}finally{setBusy('');}}
+ async function reload(){const r=await api('/vendor/payment-settings');setData(r);setCountry(r.country||'');return r;}
+ useEffect(()=>{
+  async function load(){
+   const settings=await reload();
+   if(paypalReturned&&settings.canEdit)await change('/vendor/payment-settings/paypal/refresh');
+  }
+  void load().catch(e=>setError(e.message));
+ },[]);
+ async function change(path:string,body:any={},method='POST',redirect=false){
+  setError('');setNotice('');setBusy(path);
+  try {
+   if(redirect){
+    const result=await api(path,body,method);
+    if(!result.url)throw new Error(t("The payment provider did not return an account link."));
+    window.location.assign(result.url);
+    return;
+   }
+   const result=await action(path,body,method);
+   await reload();
+   setNotice(path.endsWith('/refresh')?(result.chargesEnabled&&result.payoutsEnabled?
+    t("Payment account verified."):t("Finish verifying your account with the provider, then refresh your status.")):t("Payment settings updated."));
+  }catch(e:any){setError(e.message);}finally{setBusy('');}
+ }
  return <section className="payment-settings"><ErrorBox error={error}/>{notice&&<p className="notice" role="status">{notice}</p>}{!data?<p>{t("Loading your payment accounts…")}</p>:<>
   <div className="notice">{t("Connect a payment account to receive your share after Shopwize’s commission and tax allocation. Bank details and verification are completed securely with the provider.")} {!data.canEdit&&t("Only the store owner can change payment settings.")}</div>
   <form className="panel" onSubmit={e=>{e.preventDefault();change('/vendor/payment-settings',{country},'PUT');}}><h3>{t("Business country")}</h3><Field label={t("Registered business country (two-letter code)")} value={country} maxLength={2} pattern="[A-Z]{2}" required disabled={!data.canEdit||data.accounts.some((a:any)=>a.connected)||!!busy} onChange={(e:any)=>setCountry(e.target.value.toUpperCase())}/><button className="btn secondary" disabled={!data.canEdit||data.accounts.some((a:any)=>a.connected)||!!busy}>{t("Save business country")}</button></form>

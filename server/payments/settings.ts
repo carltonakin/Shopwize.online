@@ -4,6 +4,7 @@ import {assert} from '../util.js';
 import {config} from '../config.js';
 import {decryptPaymentSecret,encryptPaymentSecret,paymentEncryptionKey} from './secrets.js';
 import {type PaymentContext} from './runtime.js';
+import {paypalWebhookIdPattern} from './providers.js';
 
 const bool=z.enum(['true','false']);
 const short=z.string().trim().max(200);
@@ -11,7 +12,9 @@ const countries=z.string().trim().transform(v=>v.toUpperCase().split(',').map(s=
 export const settingSchemas={
   marketplace:z.object({MARKETPLACE_CURRENCY:z.string().regex(/^[A-Z]{3}$/),OPERATING_COUNTRY:z.string().regex(/^([A-Z]{2})?$/),SELLER_COUNTRIES:countries,TAX_RATE_BPS:z.string().regex(/^\d{1,5}$/).refine(v=>Number(v)<=10000),LIVE_POLICY_CONFIRMED:bool,TAX_CONFIGURATION_CONFIRMED:bool,LIVE_INTEGRATION_VERIFIED:bool}).strict(),
   stripe:z.object({STRIPE_MODE:z.enum(['test','live']),STRIPE_CONNECT_MODEL:z.enum(['','separate_charges_and_transfers']),STRIPE_SUBSCRIPTION_PRICE_ID:short.refine(v=>!v||/^price_[A-Za-z0-9]+$/.test(v),'Enter a Stripe price ID.')}).strict(),
-  paypal:z.object({PAYPAL_ENVIRONMENT:z.enum(['sandbox','live']),PAYPAL_PARTNER_ID:short,PAYPAL_WEBHOOK_ID:short,PAYPAL_BN_CODE:short,PAYPAL_FEE_REFUNDS_ENABLED:bool}).strict(),
+  paypal:z.object({PAYPAL_ENVIRONMENT:z.enum(['sandbox','live']),PAYPAL_PARTNER_ID:short,
+    PAYPAL_WEBHOOK_ID:short.refine(value=>!value||paypalWebhookIdPattern.test(value),'Enter the webhook ID shown in PayPal, not a URL.'),
+    PAYPAL_BN_CODE:short,PAYPAL_FEE_REFUNDS_ENABLED:bool}).strict(),
 };
 export type SettingScope=keyof typeof settingSchemas;
 export const secretNames:Record<SettingScope,string[]>={marketplace:[],stripe:['STRIPE_SECRET_KEY','STRIPE_WEBHOOK_SECRET'],paypal:['PAYPAL_CLIENT_ID','PAYPAL_CLIENT_SECRET']};

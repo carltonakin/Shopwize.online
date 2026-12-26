@@ -16,8 +16,14 @@ export async function refreshVendorPaymentAccount(vendorId:string,provider:strin
   }else{
     const partner=paymentValue('PAYPAL_PARTNER_ID');assert(partner,'The host must configure PayPal first.',503);
     const path='/v1/customer/partners/'+encodeURIComponent(partner)+'/merchant-integrations';
-    const current=await paypalApi(account?path+'/'+encodeURIComponent(account.externalId):path+'?tracking_id='+encodeURIComponent(vendorId));
-    assert(current.merchant_id&&current.tracking_id?.toLowerCase()===vendorId.toLowerCase(),'PayPal has not confirmed this store connection yet.',409);
+    let merchantId=account?.externalId;
+    if(!merchantId){
+      const match=await paypalApi(path+'?tracking_id='+encodeURIComponent(vendorId));
+      assert(match.merchant_id&&match.tracking_id?.toLowerCase()===vendorId.toLowerCase(),'PayPal has not confirmed this store connection yet. Finish setup in PayPal, then refresh.',409);
+      merchantId=match.merchant_id;
+    }
+    const current=await paypalApi(path+'/'+encodeURIComponent(merchantId));
+    assert(current.merchant_id===merchantId&&current.tracking_id?.toLowerCase()===vendorId.toLowerCase(),'PayPal returned a different store connection.',409);
     external=current.merchant_id;charges=!!current.payments_receivable&&!!current.primary_email_confirmed;payouts=charges;data={products:current.products,primaryEmailConfirmed:!!current.primary_email_confirmed};
   }
   await transaction(async tx=>{

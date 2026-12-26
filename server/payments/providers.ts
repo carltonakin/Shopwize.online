@@ -35,11 +35,96 @@ export const stripe:PaymentAdapter={
   async verifyWebhook(body,headers){assert(paymentValue('STRIPE_WEBHOOK_SECRET'),'Webhook secret is not configured.',503);let e;try{e=stripeClient().webhooks.constructEvent(body,headers['stripe-signature'],paymentValue('STRIPE_WEBHOOK_SECRET')!);}catch{throw new AppError(400,'Invalid Stripe webhook signature.');}return {id:e.id,type:e.type,data:{...e.data.object,_account:e.account}};}
 };
 const paypalBase=()=>paymentValue('PAYPAL_ENVIRONMENT')==='live'?'https://api-m.paypal.com':'https://api-m.sandbox.paypal.com';
-export async function paypalAccess(){assert(paymentValue('PAYPAL_CLIENT_ID')&&paymentValue('PAYPAL_CLIENT_SECRET'),'PayPal is not configured.',503);const r=await fetch(`${paypalBase()}/v1/oauth2/token`,{method:'POST',headers:{Authorization:`Basic ${Buffer.from(`${paymentValue('PAYPAL_CLIENT_ID')}:${paymentValue('PAYPAL_CLIENT_SECRET')}`).toString('base64')}`,'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials',signal:AbortSignal.timeout(15000)});assert(r.ok,'PayPal authentication failed.',502);return (await r.json()).access_token;}
-export async function paypalApi(path:string,method='GET',body?:unknown,key?:string,account?:string){
+const partnerReferralsScope='https://uri.paypal.com/services/customer/partner-referrals/readwrite';
+export const paypalWebhookIdPattern=/^[A-Za-z0-9_-]{1,200}$/;
+
+class PayPalRequestError extends AppError {
+  constructor(public upstreamStatus:number, public debugId:string) {
+    super(502,`PayPal request failed (${upstreamStatus}); reconcile before retrying.`);
+  }
+}
+
+async function paypalAccess(){
+  const client=paymentValue('PAYPAL_CLIENT_ID'), secret=paymentValue('PAYPAL_CLIENT_SECRET');
+  assert(client&&secret,'PayPal is not configured.',503);
+  const response=await fetch(`${paypalBase()}/v1/oauth2/token`,{
+    method:'POST',headers:{Authorization:`Basic ${Buffer.from(`${client}:${secret}`).toString('base64')}`,
+      'Content-Type':'application/x-www-form-urlencoded'},body:'grant_type=client_credentials',signal:AbortSignal.timeout(15000)
+  });
+  assert(response.ok,'PayPal authentication failed.',502);
+  const data=await response.json();
+  assert(typeof data.access_token==='string'&&data.access_token,'PayPal did not return an access token.',502);
+  return {accessToken:data.access_token as string, scopes:typeof data.scope==='string'?data.scope.split(/\s+/) as string[]:[]};
+}
+
+async function paypalRequest(accessToken:string,path:string,method='GET',body?:unknown,key?:string,account?:string){
   const assertion=account?`${Buffer.from(JSON.stringify({alg:'none'})).toString('base64url')}.${Buffer.from(JSON.stringify({iss:paymentValue('PAYPAL_CLIENT_ID'),payer_id:account})).toString('base64url')}.`:undefined;
-  const r=await fetch(paypalBase()+path,{method,headers:{Authorization:`Bearer ${await paypalAccess()}`,'Content-Type':'application/json',...(key?{'PayPal-Request-Id':key}:{}),...(paymentValue('PAYPAL_BN_CODE')?{'PayPal-Partner-Attribution-Id':paymentValue('PAYPAL_BN_CODE')}:{}),...(assertion?{'PayPal-Auth-Assertion':assertion}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)});
-  assert(r.ok,`PayPal request failed (${r.status}); reconcile before retrying.`,502);return r.status===204?{}:r.json();
+  const response=await fetch(paypalBase()+path,{method,headers:{Authorization:`Bearer ${accessToken}`,'Content-Type':'application/json',...(key?{'PayPal-Request-Id':key}:{}),...(paymentValue('PAYPAL_BN_CODE')?{'PayPal-Partner-Attribution-Id':paymentValue('PAYPAL_BN_CODE')}:{}),...(assertion?{'PayPal-Auth-Assertion':assertion}:{})},body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(20000)});
+  if(!response.ok){
+    const failure=await response.json().catch(()=>null);
+    const debugId=response.headers.get('PayPal-Debug-Id')??failure?.debug_id;
+    throw new PayPalRequestError(response.status,typeof debugId==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(debugId)?debugId:'');
+  }
+  return response.status===204?{}:response.json();
+}
+
+export async function paypalApi(path:string,method='GET',body?:unknown,key?:string,account?:string){
+  const {accessToken}=await paypalAccess();
+  return paypalRequest(accessToken,path,method,body,key,account);
+}
+
+export async function testPayPalConnection(){
+  const {accessToken,scopes}=await paypalAccess();
+  const mode=paymentValue('PAYPAL_ENVIRONMENT')==='live'?'live':'sandbox';
+  const checks=['PayPal accepted the saved '+mode+' credentials.'];
+  checks.push(scopes.includes(partnerReferralsScope)?'The app has the Partner Referrals permission.':
+    'The app token is missing the Partner Referrals permission. Ask PayPal to enable seller onboarding for this app.');
+  if(!paymentValue('PAYPAL_PARTNER_ID'))checks.push('Enter the PayPal partner merchant ID.');
+  const webhookId=paymentValue('PAYPAL_WEBHOOK_ID')??'';
+  const endpoint=`${config.origin}/api/webhooks/paypal`;
+  if(!paypalWebhookIdPattern.test(webhookId))checks.push('Enter the webhook ID from the PayPal app.');
+  else {
+    try {
+      const webhook=await paypalRequest(accessToken,`/v1/notifications/webhooks/${encodeURIComponent(webhookId)}`);
+      checks.push(webhook.url===endpoint?'The registered webhook URL matches Shopwize.':`Register the webhook at ${endpoint}.`);
+    } catch (error) {
+      if(!(error instanceof PayPalRequestError))throw error;
+      const reference=error.debugId?` PayPal debug ID ${error.debugId}.`:'';
+      checks.push(`PayPal could not verify this webhook ID (${error.upstreamStatus}). Check that it belongs to the same ${mode} app.${reference}`);
+    }
+  }
+  checks.push('Test seller onboarding, webhook delivery, and refunds separately.');
+  return {message:checks.join(' ')};
+}
+
+export async function paypalOnboarding(vendorId:string){
+  assert(paymentValue('PAYPAL_PARTNER_ID'),'The host must configure the PayPal partner merchant ID first.',503);
+  const mode=paymentValue('PAYPAL_ENVIRONMENT')==='live'?'live':'sandbox';
+  const {accessToken}=await paypalAccess();
+  let referral;
+  try {
+    referral=await paypalRequest(accessToken,'/v2/customer/partner-referrals','POST',{
+      tracking_id:vendorId,
+      partner_config_override:{return_url:`${config.origin}/vendor?paypal=returned`},
+      operations:[{operation:'API_INTEGRATION',api_integration_preference:{rest_api_integration:{
+        integration_method:'PAYPAL',integration_type:'THIRD_PARTY',
+        third_party_details:{features:['PAYMENT','REFUND','PARTNER_FEE','ACCESS_MERCHANT_INFORMATION']}
+      }}}],
+      products:['PPCP'],legal_consents:[{type:'SHARE_DATA_CONSENT',granted:true}]
+    },`onboard:${vendorId}`);
+  } catch (error) {
+    if(!(error instanceof PayPalRequestError))throw error;
+    const reference=error.debugId?` PayPal debug ID ${error.debugId}.`:'';
+    const message=error.upstreamStatus===403||error.upstreamStatus===401?
+      `PayPal refused seller onboarding (${error.upstreamStatus}). Ask PayPal to verify Partner Referrals and the requested marketplace features for the saved ${mode} app.`:
+      `PayPal could not start seller onboarding (${error.upstreamStatus}).`;
+    throw new AppError(502,message+reference);
+  }
+  const link=Array.isArray(referral?.links)?referral.links.find((entry:{rel?:string})=>entry.rel==='action_url')?.href:undefined;
+  const url=typeof link==='string'?URL.parse(link):null;
+  assert(url?.protocol==='https:'&&(url.hostname==='paypal.com'||url.hostname.endsWith('.paypal.com')),
+    'PayPal did not return a signup link for this store. Ask the marketplace host to check the PayPal app setup.',502);
+  return {id:vendorId,url:url.href};
 }
 function paypalCaptures(o:any):Capture[]{return (o.purchase_units||[]).flatMap((u:any)=>(u.payments?.captures||[]).map((c:any)=>({externalId:c.id,vendorOrderId:u.reference_id,amount:c.amount.value,currency:c.amount.currency_code,state:c.status==='COMPLETED'?'paid':c.status==='DECLINED'?'failed':'pending',platformFees:c.seller_receivable_breakdown?.platform_fees?.map((f:any)=>({amount:f.amount.value,currency:f.amount.currency_code}))})));}
 export const paypal:PaymentAdapter={name:'paypal',capabilities(){const mode=paymentValue('PAYPAL_ENVIRONMENT')==='live'?'live':'sandbox';return {available:!paymentConfigurationError('paypal')&&!!paymentValue('PAYPAL_CLIENT_ID')&&!!paymentValue('PAYPAL_CLIENT_SECRET')&&!!paymentValue('PAYPAL_PARTNER_ID')&&!!paymentValue('PAYPAL_WEBHOOK_ID')&&(mode!=='live'||paymentPolicy().liveReady),mode,reason:'Requires approved multiparty partner credentials, seller onboarding and signed webhooks. Buyers may see separate merchant charges.',multiSeller:true};},

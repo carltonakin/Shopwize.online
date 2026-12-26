@@ -4,7 +4,7 @@ import {admin,vendorScope,audit} from '../auth.js';
 import {query} from '../db.js';
 import {assert,AppError} from '../util.js';
 import {paymentSettingsView,savePaymentSettings} from '../payments/settings.js';
-import {demoCheckoutAvailable,providerInfo,stripeClient,paypalAccess} from '../payments/providers.js';
+import {demoCheckoutAvailable,providerInfo,stripeClient,testPayPalConnection} from '../payments/providers.js';
 import {paymentControl,paymentPolicy,paymentValue} from '../payments/runtime.js';
 import {refreshVendorPaymentAccount,syncVendorPaymentEligibility,vendorPaymentView} from '../payments/vendors.js';
 export const paymentSettings=Router();
@@ -22,7 +22,7 @@ paymentSettings.post('/admin/payment-settings/:provider/test',async(req,res)=>{
   let result;
   try{
     if(name==='stripe'){const account=await stripeClient().accounts.retrieve();result={accountId:account.id,message:'Stripe credentials verified. Webhook delivery and seller onboarding still require testing.'};}
-    else{await paypalAccess();result={message:'PayPal credentials verified. Partner approval, webhook delivery and fee refunds still require testing.'};}
+    else result=await testPayPalConnection();
   }catch{throw new AppError(502,'Could not verify '+name+' credentials. Check the saved account and mode, then try again.');}
   await audit(actor.id,'payment.connection_test',name);res.json(result);
 });
